@@ -1,196 +1,229 @@
 # xgif
 
-Turn a post link from X into an **optimized GIF** — without the X API, a login, or an API key.
+**Turn a post link from X into an optimized GIF — entirely in your browser.**
 
-Paste a link like `https://x.com/user/status/1234567890` (or a `t.co` short link) and xgif gives you
-a real `.gif` file, sized for sharing.
+No CLI, no backend, no build step, no X API key. Paste a link to an X post that
+contains a native GIF and xgif hands you back an optimized `.gif` file. The
+lookup, the video download, the conversion (ffmpeg.wasm) and the optimization
+(gifsicle.wasm) all happen in your browser tab — the GIF is never uploaded
+anywhere.
 
-```
-$ xgif https://x.com/GrimboGrim/status/1839019491835129889
-→ Looking up post…
-  GrimboGrim (Comms closed) (@GrimboGrim) · 1 GIF · via fxtwitter
-  [1/1] Downloading GIF video from X…
-  [1/1] Converting to optimized GIF (max 480px, 20 fps)…
-  [1/1] Wrote out/GrimboGrim_1839019491835129889.gif (294 KB)
-✔ GrimboGrim (Comms closed) (@GrimboGrim) — https://x.com/GrimboGrim/status/1839019491835129889
-  out/GrimboGrim_1839019491835129889.gif
-  480x216 · 8 frames · 294 KB  (from 95.2 KB source MP4 · 1280x578 @ 10 fps · 0.8s · converted in 0.5s)
-```
+Live app: **https://nandkishorjadoun.github.io/xgif/**
 
-## How it works (and why there is no X API bill)
+## How it works
 
-X has not served GIFs as GIFs for years: every "GIF" on X is really a silent, looping **H.264 MP4**
-hosted on `video.twimg.com`. So downloading the "GIF" is two problems:
+X hasn't served GIFs as GIFs for years: every "GIF" on X is a silent, looping
+H.264 **MP4** hosted on `video.twimg.com` and played in a `<video>` tag. The
+paid X API is only needed for official metadata access — not for the media
+file itself. So xgif splits the problem in two:
 
-1. **Find the MP4 URL for a post** — the paid X API is not needed for this. The public JSON API of
-   [FxTwitter](https://github.com/FixTweet/FxTwitter) (`api.fxtwitter.com`) exposes the same post
-   metadata that powers its link previews, for free and without a key. xgif uses it first and falls
-   back to two other free mirrors (vxTwitter's public JSON API, then X's own public embed/syndication
-   endpoint) in case one is down or rate-limited.
-2. **Turn the MP4 into an optimized GIF** — done locally with `ffmpeg` + `gifsicle`:
-   - probe the source (width, height, fps, duration) with `ffprobe`;
-   - cap width (default 480 px) and frame rate (default 20 fps) — never upscaling or upsampling;
-   - build one global color palette for the whole clip with `palettegen` (`stats_mode=diff`), then
-     map every frame onto it with `paletteuse` using ordered (Bayer) dithering, which compresses
-     better than ffmpeg's default GIF path and avoids per-frame flicker;
-   - finish with `gifsicle -O3 --lossy=120`, which shrinks frame diffs and drops redundant pixels;
-   - write an infinitely looping GIF (`loop 0`) and report the before/after sizes.
+1. **Find the MP4 without the X API**
+   - The link is parsed for its numeric post id (`x.com`, `twitter.com`,
+     `/i/status/`, `/i/web/status/`, `/user/statuses/`, scheme-less links,
+     mirrors like `fxtwitter.com`, or a bare numeric id).
+   - Metadata comes from **FxTwitter's public JSON API**
+     (`api.fxtwitter.com/i/status/<id>`) — free, no key, no login, and it sends
+     `Access-Control-Allow-Origin: *` so the browser can call it directly.
+     **vxTwitter** is wired in as a best-effort fallback.
+   - The response lists the post's media with `type: "gif"` and the MP4 URL(s);
+     xgif picks the highest-bitrate MP4.
+   - `t.co` short links **cannot** be expanded in the browser (t.co does not
+     allow cross-origin redirects), so xgif detects them and explains how to
+     copy the real `x.com/.../status/...` address instead.
 
-Nothing in this chain touches `api.x.com` / `api.twitter.com`, so there is no pay-per-use cost.
-The only network requests are: the metadata mirror, and a plain GET of the MP4 from
-`video.twimg.com` (the same CDN request your browser makes when you play the GIF).
+2. **Download the video from the browser**
+   - `video.twimg.com` allows cross-origin reads, **but returns 403 when the
+     `Referer` is a localhost/other-site origin**. xgif fetches the MP4 with
+     `referrerPolicy: 'no-referrer'`, streams it with progress, and retries
+     transient failures once.
 
-> **Note:** FxTwitter/vxTwitter/syndication are unofficial, best-effort services. If they are down
-> or blocked on your network, xgif fails with a clear `UPSTREAM` error instead of silently producing
-> nothing. The download itself (`video.twimg.com`) is X's own public CDN.
+3. **Convert with ffmpeg.wasm (inside a Web Worker)**
+   - The `@ffmpeg/ffmpeg` wrapper is vendored in [`vendor/ffmpeg/`](vendor/ffmpeg)
+     (MIT, v0.12.15). The ~32 MB wasm core (`@ffmpeg/core@0.12.10`) is loaded
+     from jsDelivr (unpkg as fallback) the first time it's needed, then served
+     from the browser cache.
+   - There is no ffprobe in the wasm build, so xgif probes by running
+     `ffmpeg -i input.mp4` and parsing dimensions / fps / duration from its log.
+   - One filter graph does the conversion:
+     ```
+     [0:v]fps=<max fps>,scale=<max width>:-2:flags=lanczos,split[s0][s1];
+     [s0]palettegen=max_colors=<colors>:stats_mode=diff:reserve_transparent=0[p];
+     [s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle
+     ```
+     - Caps are applied only downwards: a 400 px / 12 fps GIF is never upscaled
+       or upsampled; `Original width` / `Original fps` lift the cap entirely.
+     - One global palette for the whole clip (`stats_mode=diff`) avoids
+       per-frame flicker and compresses better than ffmpeg's default encoder.
+     - Bayer ordered dithering with `diff_mode=rectangle` keeps flat areas flat
+       and makes the next step's job easier.
+     - `-loop 0` makes the GIF loop forever.
 
-## Requirements
+4. **Shrink with gifsicle.wasm (inside a classic Web Worker)**
+   - `gifsicle-wasm@1.100.0` (GPL-2.0) is loaded from a CDN on first use:
+     `gifsicle.js` via `importScripts`, `gifsicle.wasm` via `fetch`.
+   - Runs `gifsicle -O3 --lossy=120 -o out.gif in.gif` (lossy level is
+     configurable through the API; `0` disables lossy mode).
+   - On the author's test clip: raw ffmpeg GIF **2.42 MB** → gifsicle **1.33 MB**
+     (45% smaller).
+   - If gifsicle can't load or fails (content blocker, CDN outage, …), xgif
+     falls back to the raw ffmpeg GIF and shows a note instead of failing.
 
-- [Bun](https://bun.sh) 1.1+ (runs the TypeScript directly; no build step, no npm dependencies)
-- `ffmpeg` + `ffprobe` and `gifsicle` on `PATH`:
+5. **Download**
+   - The final bytes become a `Blob` → object URL → `<img>` preview and a
+     `Download GIF` link named `<screen_name>_<post_id>.gif` (with `_<n>` when
+     the post has several GIFs).
+
+## Run it locally
+
+Everything is static files. Any static file server works; the repo ships a
+tiny development server (static files only — no backend logic) so that ES
+modules, workers and `.wasm` get the right MIME types:
 
 ```bash
-sudo apt-get install -y ffmpeg gifsicle     # Debian / Ubuntu
-brew install ffmpeg gifsicle                # macOS
+bun run dev        # http://127.0.0.1:5173/   (PORT=8080 HOST=0.0.0.0 to change)
 ```
 
-## Usage
+Or use anything else that serves the repository root:
 
 ```bash
-bun run src/cli.ts <post-url> [options]     # or: bun run start <post-url> ...
-bun run src/cli.ts info <post-url>          # show metadata without downloading
-bun run src/cli.ts serve --port 8787        # local web UI at http://127.0.0.1:8787
+python3 -m http.server 5173
+# or just open index.html via any static host / GitHub Pages
 ```
 
-Accepted links: `x.com`, `twitter.com`, `mobile.x.com`, `/i/status/…`, `/i/web/status/…`,
-`fxtwitter.com` / `vxtwitter.com` / `fixupx.com` links, `t.co/…` short links, or a bare numeric
-status id.
+> Opening `index.html` directly with `file://` will not work: browsers block ES
+> modules and workers on `file://` URLs. Serve it over `http://localhost`.
 
-### Options
+No install step, no build step, no dependencies (`package.json` lists only
+the dev server and test scripts; `vendor/ffmpeg/` is plain ESM checked in).
+
+## Options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `-o, --out <path>` | `./out/` | Output **directory**, or an exact `.gif` **file** when the path ends in `.gif` |
-| `-w, --width <px>` | `480` | Max GIF width; `0` keeps the original. Never upscales. |
-| `--fps <n>` | `20` | Max GIF frame rate; `0` keeps the original. Never upsamples. |
-| `-c, --colors <n>` | `256` | Palette size, 2–256 |
-| `--lossy <n>` | `120` | `gifsicle --lossy` level, `0` disables lossy optimization |
-| `--index <n>` | all GIFs | Only the n-th GIF in the post (1-based) |
-| `--keep-mp4` | off | Also save the source MP4 next to the GIF |
-| `--json` | off | Print a machine-readable JSON result |
-| `-h, --help` / `-v, --version` | | |
+| Max width | `480` px | Downscale to at most this width (Lanczos). `0` = original width. Never upscales. |
+| Max fps | `20` | Cap the frame rate. `0` = original fps. Never upsamples. |
+| Colors | `256` | Palette size: `256`, `128` or `64`. |
+| GIF # in post | `1` | Which GIF to take when a post has several. |
+| `lossy` (API only) | `120` | gifsicle `--lossy` level, `0`–`500`; `0` = lossless `-O3` only. |
+| `index` (API only) | `1` | 1-based GIF index within the post. |
 
-Output files are named `<screen_name>_<post_id>.gif` (or `…_1.gif`, `…_2.gif` when a post has
-several GIFs).
+The pipeline is also usable as a plain ES module (e.g. from a browser console
+or your own page):
 
-### Examples
+```js
+import { generateGif } from './src/pipeline.js';
+
+const result = await generateGif(
+  'https://x.com/troyyixq/status/2135347767434502449',
+  { width: 400, fps: 12, colors: 128, lossy: 120 },
+  { onEvent: (event) => console.log(event.type, event) },
+);
+// result.gifBytes  Uint8Array of the final GIF
+// result.filename  "troyyixq_2135347767434502449.gif"
+// plus stats: bytes, rawBytes, width, height, frames, sourceWidth, sourceFps,
+// optimizer ("gifsicle" | "ffmpeg-only"), warning, elapsedMs, …
+```
+
+### Progress events
+
+`generateGif(url, options, { onEvent })` emits:
+
+`lookup` → `tweet` → `download-progress` (`loaded`, `total`) → `download-done`
+(`bytes`) → `converter-loading` → `convert-progress` (`progress` 0–1) →
+`optimize` (`bytes`) → (`optimize-skipped` `{ warning }` on fallback) → `done`
+(`result`).
+
+Errors are thrown as `XgifError` with a stable `code` (`INVALID_URL`,
+`NOT_FOUND`, `UPSTREAM`, `NO_GIF`, `DOWNLOAD`, `CONVERTER_LOAD`, `CONVERT`,
+`BAD_OPTIONS`) and an optional human-readable `details` hint.
+
+## Tests
 
 ```bash
-# default: 480 px max width, 20 fps max, lossy 120, saved to ./out/
-bun run src/cli.ts https://x.com/GrimboGrim/status/1839019491835129889
-
-# write a specific file and keep the source MP4 for reference
-bun run src/cli.ts https://x.com/GrimboGrim/status/1839019491835129889 -o kirby.gif --keep-mp4
-
-# smaller file for chat/email limits
-bun run src/cli.ts https://x.com/GrimboGrim/status/1839019491835129889 -w 360 --fps 15 --lossy 200
-
-# metadata only (no ffmpeg needed)
-bun run src/cli.ts info https://x.com/GrimboGrim/status/1839019491835129889 --json
+bun test
 ```
 
-### Tuning size vs. quality
+**Pure unit tests only — no mocks, no network, no browser, no Wasm.** They
+cover the deterministic logic:
 
-GIF is an old format and busy, photographic footage balloons: a 3.8 s, 540×400, 20 fps clip can
-go from a 290 KB MP4 to a 5–6 MB GIF at the defaults. The defaults lean towards quality; when you
-need a smaller file, in order of impact:
+- [`tests/xurl.test.js`](tests/xurl.test.js) — post-link parsing, t.co detection,
+  `INVALID_URL` hints
+- [`tests/format.test.js`](tests/format.test.js) — byte formatting, target
+  width/fps capping (never upscale), ffmpeg filter construction, ffmpeg probe
+  log parsing, filename generation, GIF header/block inspection (dims + frames)
+- [`tests/providers.test.js`](tests/providers.test.js) — FxTwitter / vxTwitter
+  response normalization, MP4 variant selection, GIF vs video/photo handling
+- [`tests/pipeline.test.js`](tests/pipeline.test.js) — option defaults and
+  validation
+- [`tests/errors.test.js`](tests/errors.test.js) — error wrapper behaviour
 
-1. `--width 360` (or `400`) — fewer pixels helps roughly quadratically;
-2. `--fps 15` (or `12`) — each frame dropped removes a whole GIF frame;
-3. `--lossy 200` — usually 5–15 % smaller with little visible change;
-4. `--colors 128` — smaller palette, slightly banded gradients.
+The full browser pipeline (metadata fetch → MP4 download → ffmpeg.wasm →
+gifsicle.wasm → download) is exercised end-to-end in a real browser, not with
+mocked modules.
 
-Pixel-art and flat-color GIFs (like the example above) compress very well and rarely need tuning.
+## Limitations
 
-### JSON output
-
-`--json` prints one JSON object:
-
-```json
-{
-  "tweet": { "id": "…", "url": "https://x.com/…", "screenName": "…", "source": "fxtwitter" },
-  "gifs": [
-    {
-      "index": 1, "tweetIndex": 1,
-      "sourceUrl": "https://video.twimg.com/tweet_video/….mp4",
-      "gifPath": "out/GrimboGrim_1839019491835129889.gif",
-      "bytes": 301563, "width": 480, "height": 216, "frames": 8,
-      "targetWidth": 480, "targetFps": 10, "mp4Bytes": 97460,
-      "conversionMs": 480,
-      "stats": { "…": "full source/target stats" }
-    }
-  ],
-  "infoOnly": false
-}
-```
-
-On failure the exit code is non-zero (2 usage/link, 3 not found/no GIF, 4 upstream, 5 missing
-tools, 6 download/convert/IO) and, with `--json`, a JSON error goes to stderr.
-
-## Web UI
-
-`bun run src/cli.ts serve` (or `bun run serve`) starts a tiny local app on `http://127.0.0.1:8787`:
-paste a post link, pick max width / fps / GIF number, and you get an inline preview plus a
-**Download GIF** button.
-
-- `GET /api/gif?url=<post-url>&width=480&fps=20&index=1` → `image/gif` bytes
-  (`download=1` switches `Content-Disposition` to `attachment`). Metadata about the result is in the
-  URL-encoded `X-Xgif-Meta` response header.
-- `GET /api/info?url=<post-url>` → post metadata and GIF source URLs as JSON.
-
-The server binds to localhost by default and only accepts post links on X / mirror hosts (it never
-fetches arbitrary URLs), so it is safe to expose through a tunnel while you need it. If you publish
-it publicly, consider putting your own auth/rate limit in front.
-
-## Library
-
-```ts
-import { downloadGifs } from './src/xgif.ts';
-
-const result = await downloadGifs('https://x.com/user/status/1234567890123456789', {
-  out: 'gifs/',        // directory, or a file path ending in .gif
-  width: 480,
-  fps: 20,
-  lossy: 120,
-  onEvent: (e) => console.error(e.type),
-});
-console.log(result.gifs[0].gifPath);
-```
+- **Requires a network connection** — to `api.fxtwitter.com` for metadata, to
+  `video.twimg.com` for the MP4, and to a CDN (jsDelivr / unpkg) the first time
+  for the ffmpeg.wasm (~32 MB) and gifsicle.wasm (~320 KB) cores.
+- **No `t.co` links** — copy the expanded `x.com/.../status/...` URL.
+- **Depends on FxTwitter** (and vxTwitter as fallback) — if those mirrors are
+  blocked or down, the lookup fails with a clear `UPSTREAM` error. No official
+  X API is ever used.
+- **Native GIFs only** — posts containing only a regular video or photos return
+  a friendly `NO_GIF` error.
+- **Modern browser** — needs ES modules, Web Workers, WebAssembly and
+  `AbortSignal.timeout` (any current Chrome, Edge, Firefox or Safari).
+- **Big GIFs can be slow / memory-hungry** — ffmpeg.wasm is single-threaded
+  WebAssembly, so very long or very large clips can take a while; everything
+  runs in a tab (the tab must stay open).
+- **Lossy mode is lossy** — `--lossy=120` trades some dithering/colour detail
+  for roughly 40–50% smaller files. Lower it via the `lossy` option for higher
+  fidelity (e.g. `60` or `0`).
 
 ## Project layout
 
 ```
+index.html                 static page + UI markup
+styles.css                 dark theme, responsive layout
 src/
-  url.ts        parse post links, resolve t.co short links
-  providers.ts  fxtwitter → vxtwitter → X syndication, GIF/MP4 extraction
-  gif.ts        ffprobe, ffmpeg palette pipeline, gifsicle, tool checks
-  xgif.ts       orchestration: metadata → download → convert → files
-  cli.ts        command-line interface
-  server.ts     local web UI + JSON/gif endpoints
-  errors.ts     error codes and CLI exit codes
-tests/          73 tests: URL parsing, provider parsing/fallbacks, real ffmpeg/gifsicle
-                conversion (generated test clip), full mocked end-to-end runs, CLI behaviour
+  app.js                   UI wiring (form → pipeline → progress/result/error)
+  pipeline.js              the whole in-browser pipeline + progress events
+  xurl.js                  parse X/Twitter/mirror links & bare ids
+  providers.js             FxTwitter (primary) + vxTwitter (fallback) metadata
+  ffmpeg.js                load ffmpeg.wasm, probe, convert to GIF
+  gifsicle.js              main-thread client for the optimizer worker
+  gifsicle-worker.js       classic worker: loads + runs gifsicle.wasm
+  format.js                pure helpers: targets, filter, probe parser, GIF inspector
+  errors.js                XgifError + helpers
+vendor/ffmpeg/             vendored @ffmpeg/ffmpeg@0.12.15 ESM wrapper (MIT)
+scripts/dev.js             tiny static dev server (`bun run dev`)
+tests/                     pure unit tests (`bun test`)
 ```
 
-Run the tests with `bun test` (the ffmpeg/gifsicle tests are skipped automatically if the tools
-are not installed).
+There is no CLI and no server-side conversion code. `scripts/dev.js` only
+serves static files for local development; deploying means copying the static
+files (`index.html`, `styles.css`, `src/`, `vendor/`) to any static host.
 
-## Limitations
+## Deploying
 
-- **Native GIFs only.** A regular X video (MP4 with sound) is reported as "not a GIF" rather than
-  converted. GIFs inside quoted posts are not scanned.
-- **Public mirrors can wobble.** If all three metadata providers fail, you get `UPSTREAM` with the
-  per-provider reason (e.g. `vxtwitter: HTTP 403; syndication: HTTP 403`). Deleting/private/
-  age-restricted posts may be reported as `NOT_FOUND`.
-- **No X login or cookies** are used, so nothing here depends on your account or risks it.
-- Respect creators' rights and X's terms when you download and re-share media.
+The repository root is the site root. GitHub Pages is enabled on `main`
+(deploy from branch, `/` root), so every push to `main` publishes the app at
+`https://nandkishorjadoun.github.io/xgif/`. Netlify, Cloudflare Pages, Vercel
+or any bucket that serves static files with correct MIME types works too
+(no build command, publish directory `.`).
+
+## Credits & licenses
+
+- **[FxTwitter](https://github.com/FixTweet/FxTwitter)** — public post metadata.
+- **[@ffmpeg/ffmpeg](https://github.com/ffmpegwasm/ffmpeg.wasm)** `0.12.15`
+  (MIT) — wrapper vendored in `vendor/ffmpeg/`; **@ffmpeg/core** `0.12.10`
+  (MIT) is loaded from CDN at runtime.
+- **[gifsicle-wasm](https://www.npmjs.com/package/gifsicle-wasm)** `1.100.0`
+  (GPL-2.0-only) by [ysamlan](https://github.com/ysamlan/gifsicle-bin), built
+  from [gifsicle](https://www.lcdf.org/gifsicle/) by Eddie Kohler — loaded from
+  CDN at runtime as a separate worker.
+- See [`vendor/README.md`](vendor/README.md) for exact versions, hashes and
+  provenance.
+
+This project is not affiliated with X Corp.

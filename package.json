@@ -1,19 +1,15 @@
 {
   "name": "xgif",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Turn a post link from X into an optimized GIF — no X API required.",
+  "description": "Turn a post link from X into an optimized GIF — entirely in your browser, no X API required.",
   "repository": {
     "type": "git",
     "url": "https://github.com/NandkishorJadoun/xgif.git"
   },
   "type": "module",
-  "bin": {
-    "xgif": "./src/cli.ts"
-  },
   "scripts": {
-    "start": "bun run src/cli.ts",
-    "serve": "bun run src/cli.ts serve",
+    "dev": "bun run scripts/dev.js",
     "test": "bun test"
   }
 }

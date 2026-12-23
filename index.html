@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>xgif — X post to optimized GIF, right in your browser</title>
+  <meta name="description" content="Paste a link to an X post with a native GIF and get an optimized GIF back. Everything runs in your browser — no CLI, no server, no X API.">
+  <meta name="theme-color" content="#070910">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230c1020'/%3E%3Ctext x='32' y='46' font-family='Arial,Helvetica,sans-serif' font-size='42' font-weight='700' text-anchor='middle' fill='%238b7bff'%3Ex%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <a class="wordmark" href="./" aria-label="xgif home">xgif<span class="wordmark-dot">.</span></a>
+      <span class="pill"><span class="pill-dot" aria-hidden="true"></span>100% in your browser</span>
+    </header>
+
+    <main>
+      <section class="hero">
+        <h1>Turn an X post into an <span class="accent">optimized GIF</span>.</h1>
+        <p class="lede">
+          Paste a link to a post with a native GIF. xgif finds the video, converts it, compresses it
+          and hands you the file — no X API, no CLI, no server, and the GIF never leaves this tab.
+        </p>
+      </section>
+
+      <form id="gif-form" class="card form" novalidate autocomplete="off">
+        <div class="opt opt-url">
+          <label class="label" for="post-url">Post link</label>
+          <div class="url-row">
+            <input
+              id="post-url"
+              name="url"
+              type="url"
+              inputmode="url"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="https://x.com/user/status/1234567890123456789"
+              required
+              aria-describedby="url-hint"
+            >
+            <button class="btn btn-primary" id="submit-btn" type="submit">
+              <span class="spinner" aria-hidden="true"></span>
+              <span class="btn-label">Get GIF</span>
+            </button>
+          </div>
+          <p class="hint" id="url-hint">A link like <code>x.com/&lt;user&gt;/status/&lt;id&gt;</code>, or just the numeric post id.</p>
+        </div>
+
+        <div class="options">
+          <label class="opt">
+            <span class="label">Max width</span>
+            <select name="width" id="opt-width">
+              <option value="480" selected>480 px</option>
+              <option value="400">400 px</option>
+              <option value="360">360 px</option>
+              <option value="320">320 px</option>
+              <option value="0">Original width</option>
+            </select>
+          </label>
+
+          <label class="opt">
+            <span class="label">Max fps</span>
+            <select name="fps" id="opt-fps">
+              <option value="20" selected>20 fps</option>
+              <option value="15">15 fps</option>
+              <option value="12">12 fps</option>
+              <option value="10">10 fps</option>
+              <option value="0">Original fps</option>
+            </select>
+          </label>
+
+          <label class="opt">
+            <span class="label">Colors</span>
+            <select name="colors" id="opt-colors">
+              <option value="256" selected>256 colors</option>
+              <option value="128">128 colors</option>
+              <option value="64">64 colors</option>
+            </select>
+          </label>
+
+          <label class="opt">
+            <span class="label">GIF # in post</span>
+            <input name="index" id="opt-index" type="number" min="1" max="100" step="1" value="1" inputmode="numeric">
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn btn-ghost" id="example-btn" type="button">
+            Try an example
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M4 12 12 4M6 4h6v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span class="local-note">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+            Runs locally in this tab · nothing is uploaded
+          </span>
+        </div>
+      </form>
+
+      <section id="progress" class="card progress" role="status" aria-live="polite" hidden>
+        <div class="progress-head">
+          <span id="progress-label" class="progress-label">Starting…</span>
+          <span id="progress-percent" class="progress-percent"></span>
+        </div>
+        <div class="bar" id="progress-bar" role="progressbar" aria-label="Conversion progress" aria-valuemin="0" aria-valuemax="100">
+          <div id="progress-fill" class="bar-fill"></div>
+        </div>
+        <ol class="steps" aria-label="Steps">
+          <li class="step" data-step="lookup"><span class="step-dot" aria-hidden="true"></span><span>Look up post</span></li>
+          <li class="step" data-step="download"><span class="step-dot" aria-hidden="true"></span><span>Download video</span></li>
+          <li class="step" data-step="convert"><span class="step-dot" aria-hidden="true"></span><span>Convert with ffmpeg</span></li>
+          <li class="step" data-step="optimize"><span class="step-dot" aria-hidden="true"></span><span>Optimize with gifsicle</span></li>
+        </ol>
+      </section>
+
+      <section id="error" class="card error" role="alert" hidden>
+        <h2>That didn’t work</h2>
+        <p id="error-message"></p>
+        <p id="error-details" hidden></p>
+      </section>
+
+      <section id="result" class="card result" tabindex="-1" hidden>
+        <div class="result-head">
+          <h2>Your GIF is ready</h2>
+          <span class="result-badge">GIF · loops forever</span>
+        </div>
+
+        <div class="preview">
+          <img id="preview-img" alt="Preview of the converted GIF">
+        </div>
+
+        <div class="result-meta">
+          <a id="result-link" href="#" target="_blank" rel="noopener noreferrer"></a>
+          <p id="result-text" hidden></p>
+        </div>
+
+        <dl class="stats">
+          <div class="stat stat-highlight">
+            <dt>GIF size</dt>
+            <dd><span class="stat-value" data-stat="size">—</span><span class="stat-sub" data-sub="size"></span></dd>
+          </div>
+          <div class="stat">
+            <dt>Dimensions</dt>
+            <dd><span class="stat-value" data-stat="dims">—</span><span class="stat-sub" data-sub="dims"></span></dd>
+          </div>
+          <div class="stat">
+            <dt>Frames</dt>
+            <dd><span class="stat-value" data-stat="frames">—</span><span class="stat-sub" data-sub="frames"></span></dd>
+          </div>
+          <div class="stat">
+            <dt>Source video</dt>
+            <dd><span class="stat-value" data-stat="source">—</span><span class="stat-sub" data-sub="source"></span></dd>
+          </div>
+          <div class="stat">
+            <dt>Total time</dt>
+            <dd><span class="stat-value" data-stat="time">—</span><span class="stat-sub" data-sub="time"></span></dd>
+          </div>
+        </dl>
+
+        <p id="result-warning" class="note" hidden></p>
+
+        <div class="download-row">
+          <a id="download-link" class="btn btn-primary btn-download" download href="#">
+            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2v8m0 0 3.2-3.2M8 10 4.8 6.8M3 13h10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Download GIF
+          </a>
+          <span id="result-filename" class="filename"></span>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>
+        Metadata via <a href="https://github.com/FixTweet/FxTwitter" target="_blank" rel="noopener noreferrer">FxTwitter</a>.
+        Conversion by <a href="https://ffmpegwasm.netlify.app/" target="_blank" rel="noopener noreferrer">ffmpeg.wasm</a> and
+        optimization by <a href="https://github.com/ysamlan/gifsicle-bin" target="_blank" rel="noopener noreferrer">gifsicle.wasm</a> —
+        both running inside your browser tab.
+      </p>
+      <p>No X API key, no backend, no uploads. <a href="https://github.com/NandkishorJadoun/xgif" target="_blank" rel="noopener noreferrer">Source on GitHub</a>.</p>
+    </footer>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
